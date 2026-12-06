@@ -1,17 +1,36 @@
 #![feature(slice_from_ptr_range)]
-use ui::{Result, run, Widget, EventContext, Event::{self, Key}, size, int2, vulkan, shader};
-use vulkan::{default, Context, Commands, Arc, Image as GPUImage, image, PrimitiveTopology, ImageView, WriteDescriptorSet, DescriptorImageInfo, linear};
+use std::{collections::HashSet, os::fd::OwnedFd, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}};
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher, event::{AccessKind, AccessMode}};
+use ui::{Result, Widget, EventContext, Event::{self, Key, Trigger}, new_trigger, run_with_trigger, trigger, size, int2, vulkan, shader};
+use vulkan::{default, Context, Commands, Image as GPUImage, image, PrimitiveTopology, ImageView, WriteDescriptorSet, DescriptorImageInfo, linear};
 use image::{load_rgb8, rgba8};
 shader!{view}
 
+fn watch_target(path: &Path) -> (PathBuf, PathBuf) {
+	let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+	let parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+	let full = match path.file_name() {
+		Some(name) => parent.join(name),
+		None => std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+	};
+	(parent, full)
+}
+
+fn load_gpu_image(context: &Context, commands: &mut Commands, path: &Path) -> Result<Arc<GPUImage>> {
+	image(context, commands, load_rgb8(path).map(|v| rgba8::from(v)).as_ref())
+}
+
 struct App {
 	pass: view::Pass,
-	images: Box<[std::path::PathBuf]>,
+	images: Box<[PathBuf]>,
 	image: Arc<GPUImage>,
 	index: usize,
+	pending: Arc<Mutex<Vec<PathBuf>>>,
+	triggered: Arc<AtomicBool>,
+	_watcher: RecommendedWatcher,
 }
 impl App {
-	fn new(context: &Context, commands: &mut Commands) -> Result<Self> {
+	fn new(context: &Context, commands: &mut Commands, trigger_fd: Arc<OwnedFd>) -> Result<Self> {
 		let mut args = std::env::args().skip(1).peekable();
 		let args: Box<[_]> = if args.peek().is_none() { Box::new([".".into()]) } else { args.collect() };
 		let mut images = Vec::new();
@@ -23,8 +42,32 @@ impl App {
 			}
 		}
 		let images = images.into_boxed_slice();
-		let image = image(context, commands, load_rgb8(&images[0]).map(|v| rgba8::from(v)).as_ref())?;
-		Ok(Self{pass: view::Pass::new(context, false, PrimitiveTopology::TriangleList, false)?, images, image, index: 0})
+		let image = load_gpu_image(context, commands, &images[0])?;
+
+		let pending = Arc::new(Mutex::new(Vec::new()));
+		let triggered = Arc::new(AtomicBool::new(false));
+		let mut watcher = {
+			let pending = pending.clone();
+			let triggered = triggered.clone();
+			notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+				let Ok(event) = res else { return };
+				if matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_) | EventKind::Access(AccessKind::Close(AccessMode::Write))) {
+					pending.lock().unwrap().extend(event.paths);
+					if !triggered.swap(true, Ordering::AcqRel) {
+						let _ = trigger(&*trigger_fd);
+					}
+				}
+			})?
+		};
+		let mut watched = HashSet::new();
+		for path in &images {
+			let (parent, _) = watch_target(path);
+			if watched.insert(parent.clone()) {
+				watcher.watch(&parent, RecursiveMode::NonRecursive)?;
+			}
+		}
+
+		Ok(Self{pass: view::Pass::new(context, false, PrimitiveTopology::TriangleList, false)?, images, image, index: 0, pending, triggered, _watcher: watcher})
 	}
 }
 
@@ -44,14 +87,34 @@ fn paint(&mut self, context: &Context, commands: &mut Commands, target: Arc<Imag
 	Ok(())
 }
 fn event(&mut self, context: &Context, commands: &mut Commands, _size: size, _: &mut EventContext, event: &Event) -> Result<bool> {
-	let need_paint = match event {
-		Key('←') => { self.index = (self.index+self.images.len()-1)%self.images.len(); true },
-		Key('→') => { self.index = (self.index+1)%self.images.len(); true },
-		_ => false,
-	};
-	if need_paint { self.image = image(context, commands, load_rgb8(&self.images[self.index]).map(|v| rgba8::from(v)).as_ref())?; }
-	Ok(need_paint)
+	match event {
+		Key('←') => {
+			self.index = (self.index+self.images.len()-1)%self.images.len();
+			self.image = load_gpu_image(context, commands, &self.images[self.index])?;
+			Ok(true)
+		}
+		Key('→') => {
+			self.index = (self.index+1)%self.images.len();
+			self.image = load_gpu_image(context, commands, &self.images[self.index])?;
+			Ok(true)
+		}
+		Trigger => {
+			self.triggered.store(false, Ordering::Release);
+			let paths = std::mem::take(&mut *self.pending.lock().unwrap());
+			let (_, current) = watch_target(&self.images[self.index]);
+			if !paths.iter().any(|p| p == &current) { return Ok(false); }
+			match load_gpu_image(context, commands, &self.images[self.index]) {
+				Ok(image) => { self.image = image; Ok(true) }
+				Err(e) => { eprintln!("reload {}: {e}", self.images[self.index].display()); Ok(false) }
+			}
+		}
+		_ => Ok(false),
+	}
 }
 }
 
-fn main() -> Result { run("view", Box::new(|context, commands| Ok(Box::new(App::new(context, commands)?)))) }
+fn main() -> Result {
+	let trigger_fd = Arc::new(new_trigger()?);
+	let t = trigger_fd.clone();
+	run_with_trigger(&*trigger_fd, "view", Box::new(move |context, commands| Ok(Box::new(App::new(context, commands, t)?))))
+}
