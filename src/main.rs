@@ -3,7 +3,7 @@ use std::{collections::HashSet, os::fd::OwnedFd, path::{Path, PathBuf}, sync::{A
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher, event::{AccessKind, AccessMode}};
 use ui::{Result, Widget, EventContext, Event::{self, Key, Trigger}, new_trigger, run_with_trigger, trigger, size, int2, vulkan, shader};
 use vulkan::{default, Context, Commands, Image as GPUImage, image, PrimitiveTopology, ImageView, WriteDescriptorSet, DescriptorImageInfo, linear};
-use image::{load_rgb8, rgba8};
+use image::{Image, rgb, rgba, load_rgba8, load_exr, sRGB8_OETF12, oetf8_12, oetf8_12_rgb, sRGB8_EOTF, eotf8_rgb};
 shader!{view}
 
 fn watch_target(path: &Path) -> (PathBuf, PathBuf) {
@@ -16,14 +16,20 @@ fn watch_target(path: &Path) -> (PathBuf, PathBuf) {
 	(parent, full)
 }
 
-use image::{Image, load_exr, sRGB8_OETF12, oetf8_12, rgb};
 fn load_gpu_image(context: &Context, commands: &mut Commands, path: &Path) -> Result<Arc<GPUImage>> {
 	let image = if let Ok(image) = load_exr(path) {
 	    let [Some(&min), Some(&max)] = [image.data.iter().min_by(|a,b| f32::total_cmp(a,b)), image.data.iter().max_by(|a,b| f32::total_cmp(a,b))] else {unreachable!()};
 	    let oetf = &sRGB8_OETF12;
-	    Image::from_iter(image.size, image.data.iter().map(|&z| { let v = oetf8_12(oetf, ((z-min)/(max-min)).clamp(0., 1.)); rgb{r: v, g: v, b: v}}))
-    } else { load_rgb8(path) };
-	self::image(context, commands, image.map(|v| rgba8::from(v)).as_ref())
+	    Image::from_iter(image.size, image.data.iter().map(|&z| { let v = oetf8_12(oetf, ((z-min)/(max-min)).clamp(0., 1.)); rgba{r: v, g: v, b: v, a: 0xFF}}))
+    } else { 
+		let oetf = &sRGB8_OETF12;
+		let eotf = &sRGB8_EOTF;
+		load_rgba8(path).map(|rgba{r,g,b,a}| {
+			let rgb{r,g,b} = oetf8_12_rgb(oetf, (a as f32 / 255.) * eotf8_rgb(eotf, rgb{r,g,b}));
+			rgba{r,g,b,a}
+		}) 
+	};
+	self::image(context, commands, image.as_ref())
 }
 
 struct App {
@@ -73,7 +79,7 @@ impl App {
 			}
 		}
 
-		Ok(Self{pass: view::Pass::new(context, false, PrimitiveTopology::TriangleList, false)?, images, image, index: 0, pending, triggered, _watcher: watcher})
+		Ok(Self{pass: view::Pass::new(context, false, PrimitiveTopology::TriangleList, true)?, images, image, index: 0, pending, triggered, _watcher: watcher})
 	}
 }
 
