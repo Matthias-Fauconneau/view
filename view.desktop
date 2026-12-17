@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=View
+Comment=Lightweight image viewer
+Exec=/home/matthias/.cargo/bin/view %F
+Icon=image-x-generic
+Terminal=false
+Categories=Graphics;Viewer;
+MimeType=image/png;image/jpeg;image/webp;image/tiff;

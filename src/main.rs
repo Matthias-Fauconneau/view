@@ -16,8 +16,14 @@ fn watch_target(path: &Path) -> (PathBuf, PathBuf) {
 	(parent, full)
 }
 
+use image::{Image, load_exr, sRGB8_OETF12, oetf8_12, rgb};
 fn load_gpu_image(context: &Context, commands: &mut Commands, path: &Path) -> Result<Arc<GPUImage>> {
-	image(context, commands, load_rgb8(path).map(|v| rgba8::from(v)).as_ref())
+	let image = if let Ok(image) = load_exr(path) {
+	    let [Some(&min), Some(&max)] = [image.data.iter().min_by(|a,b| f32::total_cmp(a,b)), image.data.iter().max_by(|a,b| f32::total_cmp(a,b))] else {unreachable!()};
+	    let oetf = &sRGB8_OETF12;
+	    Image::from_iter(image.size, image.data.iter().map(|&z| { let v = oetf8_12(oetf, ((z-min)/(max-min)).clamp(0., 1.)); rgb{r: v, g: v, b: v}}))
+    } else { load_rgb8(path) };
+	self::image(context, commands, image.map(|v| rgba8::from(v)).as_ref())
 }
 
 struct App {
@@ -71,7 +77,7 @@ impl App {
 	}
 }
 
-impl Widget for App { 
+impl Widget for App {
 fn paint(&mut self, context: &Context, commands: &mut Commands, target: Arc<ImageView>, _: size, _: int2) -> Result<()> {
 	let Self{pass, image, ..} = self;
 	let [target_w, target_h, _] = target.image().extent().map(|x| x as f32);
